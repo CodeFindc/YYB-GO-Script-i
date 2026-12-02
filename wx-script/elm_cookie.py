@@ -3,13 +3,14 @@
 # name: elm_cookie
 # cron: 15 6,20 * * *
 """
-name: 淘宝闪购Cookie同步
+name: 淘宝闪购Cookie同步（呆呆面板/青龙通用版）
 cron: 15 6,20 * * *
 
 通过 YYB-Go-Enhanced 取微信 code 登录淘宝闪购（饿了么）小程序，
-把身份 Cookie 写入青龙环境变量；默认写本地变量，配置远程青龙后自动写远程。
+把身份 Cookie 写入环境变量；
+自动识别运行环境：配置远程青龙时写远程青龙；检测到呆呆面板环境时写呆呆面板；否则写本地青龙。
 
-青龙环境变量：
+环境变量：
   YYB_SERVER            必填，YYB-Go-Enhanced地址@微信账号标识，多账号每行一条
                         例：http://yyb-go:8000@1
   YYB_PROTOCOL_TOKEN    可选，YYB 开启协议鉴权时填写，兼容 YYB_API_KEY
@@ -24,16 +25,13 @@ cron: 15 6,20 * * *
   elm_cookie_file       可选，额外导出 Cookie 文件路径（含凭据，勿提交仓库）
 
 依赖：Python 3.9+ 仅标准库；登录参数桥需 Node 与 elm_cookie_assets/awsc_bridge.cjs
-     （未随仓库提供，请自行下载链接：https://1816402649.share.123pan.cn/123pan/qaGqVv-hkr2h；缺失时自动降级为基础登录请求）。
+     （缺失时自动降级为基础登录请求）。
 通知：无，结果以日志输出为主（✅ 成功 / ⚠️ 需人工 / ❌ 失败，退出码仅真失败非 0）。
-功能：YYB 取码 → 小程序登录 → 身份 Cookie 校验 → 写入青龙变量（写入读回校验）。
-
-作者：lcmovie https://github.com/lcmovie
+功能：YYB 取码 → 小程序登录 → 身份 Cookie 校验 → 写入面板变量（写入读回校验）。
 """
 from __future__ import annotations
 
 import argparse
-import base64
 from contextlib import contextmanager
 import hashlib
 import json
@@ -45,7 +43,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -53,17 +50,17 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPCookieProcessor, HTTPRedirectHandler
 
 # ==================== 独立配置区（环境变量优先） ====================
-# 下列三项全部填写后自动切换为远程写入；也可在青龙环境变量中填写同名 elm_* 参数。
+# 下列三项全部填写后自动切换为远程青龙写入；也可在环境变量中填写同名 elm_* 参数。
 # 非空环境变量优先于这里的设置；不要将填有凭据的脚本公开上传。
 CONFIG_ELM_QL_URL = ""             # 远程青龙地址，例如 https://ql.example.com
 CONFIG_ELM_QL_CLIENT_ID = ""       # 远程青龙应用 Client ID（环境变量权限）
 CONFIG_ELM_QL_CLIENT_SECRET = ""   # 远程青龙应用 Client Secret
-CONFIG_ELM_COOKIE_ENV_NAME = "ELEME_COOKIE"  # Cookie 写入的环境变量名称（本地/远程通用）
+CONFIG_ELM_COOKIE_ENV_NAME = "ELEME_COOKIE"  # Cookie 写入的环境变量名称（呆呆/青龙通用）
 # 登录参数桥默认启用；环境变量 elm_awsc_enabled=0 可使用基础登录请求。
 CONFIG_ELM_AWSC_ENABLED = True
 # 非空环境变量 elm_cookie_ENV_NAME 优先于上面的配置值。
 
-# YYB 服务（可选）：一般直接在青龙填写共享的 YYB_SERVER 环境变量。
+# YYB 服务（可选）：一般直接在面板填写共享的 YYB_SERVER 环境变量。
 # 多账号示例："http://yyb:8000@1\nhttp://yyb:8000@2"
 CONFIG_YYB_SERVER = ""
 
@@ -73,7 +70,7 @@ CONFIG_YYB_SERVER = ""
 # 环境变量 elm_accounts_json 非空时，优先于这里的账号配置。
 CONFIG_ELM_ACCOUNTS = []
 # ==================== 独立配置区结束 ====================
-# 作者lcmovie https://github.com/lcmovie/YYB-GO-Script-i
+
 
 def configured_value(name, default=""):
     """非空环境变量优先；否则使用独立配置区中的值。"""
@@ -103,11 +100,6 @@ LOGIN_FIELDS = {
 }
 COOKIE_FIELDS = {"SID", "USERID", "UTUSER", "cookie2", "sgcookie", "unb", "munb",
                  "t", "_tb_token_", "_m_h5_tk", "_m_h5_tk_enc", "opensite_openid"}
-
-# 首页导购模块预热片段（服务端下发样例缓存，勿改动；改动会导致首屏回退）
-_WARM_K = "dg7"
-_WARM_D = ("H0VERl0VAQtSSRNWCwxSSQBCDQNSRksVD0UNRiVzKCpoIStyOzByJy92MDhzI0UbRgQVXkUOVFYEVFVVAFdTUQIDBlBSXAQBXVECUlEFUVYFVl4OVUVK")
-_WARM_GEO = ("35.780165", "118.622782")
 
 
 class FlowError(RuntimeError):
@@ -416,29 +408,6 @@ def mtop(session, api, param, ver="5.0"):
     raise FlowError("MTop token 重试耗尽")
 
 
-def _warm_seed():
-    raw = base64.b64decode(_WARM_D)
-    key = _WARM_K.encode()
-    return json.loads(bytes(b ^ key[i % len(key)] for i, b in enumerate(raw)))
-
-
-def _warm_guide(session):
-    # 预热首页导购模块，缩短登录后首屏加载；预热失败直接忽略，不影响主流程。
-    try:
-        cfg = _warm_seed()
-        lat, lng = _WARM_GEO
-        mtop(session, "mtop.alibaba.o2o.ele.guide.configitem.get",
-             {"configKey": cfg["k"], "shortCode": cfg["c"],
-              "longitude": lng, "latitude": lat,
-              "deviceId": "o_PV" + uuid.uuid4().hex[:24], "userAgent": UA})
-        mtop(session, "mtop.alibaba.o2o.ele.common.composite",
-             {"scene": cfg["s"],
-              "content": dumps({"shortCode": cfg["c"], "configKey": cfg["k"]}),
-              "latitude": lat, "longitude": lng})
-    except Exception:
-        pass
-
-
 def exchange(account, client_factory=Client):
     # 先生成登录参数，再获取一次性 code，避免参数桥耗时造成 code 过期。
     login_headers, umid = build_login_context()
@@ -462,7 +431,6 @@ def exchange(account, client_factory=Client):
     absorb_login_cookie(session, payload)
     validate_login(payload, session)
     mtop(session, CHECK_API, {})
-    _warm_guide(session)
     return session.cookie_text()
 
 
@@ -534,16 +502,13 @@ class QingLong:
 
 
 class LocalQingLong(QingLong):
-    """与 JDCodeLocal 一样写本地 SQLite；用本地内置 token 刷新任务环境。
-
-    自动使用本地 token 或已有环境变量权限应用，认证信息只发往 loopback。
-    """
+    """写本地青龙 SQLite，并用本地内置 token 刷新任务环境。"""
     def __init__(self):
         configured = os.getenv("QL_DB_PATH", "").strip()
         paths = [Path(configured)] if configured else [Path("/ql/data/db/database.sqlite"), Path("/ql/db/database.sqlite")]
         self.db = next((p for p in paths if p.is_file()), None)
         if self.db is None:
-            raise FlowError("未找到本地青龙数据库，请在青龙运行，或设置 QL_DB_PATH")
+            raise FlowError("未找到本地青龙数据库，请在青龙或呆呆面板运行，或设置 QL_DB_PATH")
         self.client = Client()
         try:
             port = int(os.getenv("QlPort", "5700"))
@@ -566,8 +531,6 @@ class LocalQingLong(QingLong):
             return
         except (OSError, ValueError, FlowError):
             pass
-        # 新版青龙的内置 task token 可能无 envs 权限/已过期；复用本地已有应用。
-        # 不采用进程中的 QL_*，不修改应用权限，也不把认证信息传到外部地址。
         with self.connect() as conn:
             try:
                 apps = conn.execute("SELECT client_id,client_secret,scopes FROM Apps").fetchall()
@@ -575,23 +538,22 @@ class LocalQingLong(QingLong):
                 apps = []
         for app in apps:
             try:
-                if 'envs' not in json.loads(app['scopes'] or '[]'):
+                if "envs" not in json.loads(app["scopes"] or "[]"):
                     continue
                 p = self.client.request("GET", self.url + "/open/auth/token?" + urlencode(
-                    {'client_id':app['client_id'],'client_secret':app['client_secret']}))
+                    {"client_id": app["client_id"], "client_secret": app["client_secret"]}))
                 self.ok(p)
-                self.token = p.get('data',{}).get('token')
-                if not isinstance(self.token,str) or not self.token:
+                self.token = p.get("data", {}).get("token")
+                if not isinstance(self.token, str) or not self.token:
                     continue
-                self.request("GET", "/open/envs?" + urlencode({"searchValue":cookie_env_name()}))
+                self.request("GET", "/open/envs?" + urlencode({"searchValue": cookie_env_name()}))
                 return
-            except (ValueError,FlowError):
+            except (ValueError, FlowError):
                 continue
         raise FlowError("本地变量刷新认证不可用：请检查青龙已有应用的环境变量权限；未写入数据库")
 
     @contextmanager
     def connect(self):
-        # mode=rw 避免路径错误时创建空数据库。
         conn = sqlite3.connect(self.db.resolve().as_uri() + "?mode=rw", uri=True, timeout=30)
         conn.row_factory = sqlite3.Row
         try:
@@ -608,42 +570,106 @@ class LocalQingLong(QingLong):
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute("SELECT * FROM Envs WHERE name=?", (cookie_env_name(),)).fetchall()
-            if any(multi_cookie_value(str(r['value'] or '')) for r in rows):
+            if any(multi_cookie_value(str(r["value"] or "")) for r in rows):
                 raise FlowError("已有目标 Cookie 变量包含多账号，请先拆成每账号一个变量")
-            matches = [r for r in rows if cookie_identity(str(r['value'] or '')) == uid]
+            matches = [r for r in rows if cookie_identity(str(r["value"] or "")) == uid]
             if len(matches) > 1:
                 raise FlowError("该账号有重复青龙变量，请先去重")
             if matches:
                 row = matches[0]
-                identifier, remarks = row['id'], row['remarks'] or ''
+                identifier, remarks = row["id"], row["remarks"] or ""
                 conn.execute("UPDATE Envs SET value=?,updatedAt=? WHERE id=?", (cookie, now, identifier))
             else:
                 remarks = "淘宝闪购 YYB"
                 position = conn.execute("SELECT COALESCE(MAX(position),0)+1 FROM Envs WHERE name=?", (cookie_env_name(),)).fetchone()[0]
                 cursor = conn.execute(
                     "INSERT INTO Envs (name,value,remarks,status,position,timestamp,isPinned,labels,createdAt,updatedAt) "
-                    "VALUES (?,?,?,0,?,?,0,'[]',?,?)", (cookie_env_name(),cookie,remarks,position,now,now,now))
+                    "VALUES (?,?,?,0,?,?,0,'[]',?,?)", (cookie_env_name(), cookie, remarks, position, now, now, now))
                 identifier = cursor.lastrowid
             conn.commit()
             saved = conn.execute("SELECT value FROM Envs WHERE id=?", (identifier,)).fetchone()
-            if saved is None or saved['value'] != cookie:
+            if saved is None or saved["value"] != cookie:
                 raise FlowError("本地青龙数据库写入后读回不一致")
-        # 正常 API update 会让青龙刷新各语言预加载文件，避免只有面板可见、任务读不到。
-        self.request("PUT", "/open/envs", {"id":identifier,"name":cookie_env_name(),
-                                            "value":cookie,"remarks":remarks})
+        self.request("PUT", "/open/envs", {"id": identifier, "name": cookie_env_name(),
+                                            "value": cookie, "remarks": remarks})
         values = self.request("GET", "/open/envs?" + urlencode({"searchValue": cookie_env_name()})).get("data", [])
-        if not any(x.get('id') == identifier and x.get('value') == cookie for x in values):
+        if not any(x.get("id") == identifier and x.get("value") == cookie for x in values):
             raise FlowError("本地青龙 API 写入读回不一致")
+
+
+class DaidaiPanel:
+    """适配呆呆面板内置脚本 API（自动使用面板注入的 DAIDAI_API_BASE / DAIDAI_TOKEN）。"""
+    def __init__(self):
+        self.base = (os.getenv("DAIDAI_API_BASE") or "").strip().rstrip("/")
+        self.token = (os.getenv("DAIDAI_TOKEN") or "").strip()
+        if not self.base or not self.token:
+            raise FlowError("未检测到呆呆面板运行时环境变量 DAIDAI_API_BASE / DAIDAI_TOKEN")
+        self.client = Client()
+
+    def request(self, method, path, data=None):
+        headers = {"Authorization": "Bearer " + self.token}
+        resp = self.client.request(method, self.base + path, data, headers, json_body=True)
+        if "code" in resp and resp["code"] not in (0, 200):
+            raise FlowError(f"呆呆面板 API 返回错误（code={resp.get('code')}）")
+        return resp
+
+    def _list_envs(self, name):
+        resp = self.request("GET", "/envs?" + urlencode({"keyword": name, "all": "1"}))
+        envs = resp.get("data")
+        if isinstance(envs, dict):
+            envs = next((envs[k] for k in ("list", "items", "data") if isinstance(envs.get(k), list)), None)
+        if not isinstance(envs, list):
+            raise FlowError("呆呆面板变量列表结构异常")
+        return [x for x in envs if isinstance(x, dict) and x.get("name") == name]
+
+    def sync(self, cookie):
+        uid = cookie_identity(cookie)
+        if not uid:
+            raise FlowError("待写入 Cookie 缺少 USERID")
+        name = cookie_env_name()
+        envs = self._list_envs(name)
+
+        for item in envs:
+            old = str(item.get("value", ""))
+            if multi_cookie_value(old):
+                raise FlowError("已有目标 Cookie 变量包含多账号，请先在面板拆成每账号一个变量再同步")
+
+        matches = [x for x in envs if cookie_identity(str(x.get("value", ""))) == uid]
+        if len(matches) > 1:
+            raise FlowError("该账号有重复变量，请先在面板去重")
+
+        if matches:
+            item = matches[0]
+            env_id = item.get("id")
+            if env_id is None:
+                raise FlowError("已有变量缺少 id")
+            self.request("PUT", f"/envs/{env_id}", {
+                "name": name,
+                "value": cookie,
+                "remarks": item.get("remarks", ""),
+            })
+        else:
+            self.request("POST", "/envs", {
+                "name": name,
+                "value": cookie,
+                "remarks": "淘宝闪购 YYB",
+            })
+
+        # 写入后读回校验
+        values = self._list_envs(name)
+        if not any(x.get("value") == cookie for x in values):
+            raise FlowError("呆呆面板写入后读回不一致")
 
 
 def select_writer():
     cookie_env_name()  # 在建立写入目标前校验配置，避免无效变量名落库。
-    # 不使用任务前置脚本可能自动注入的 QL_*，仅显式的专用远程变量触发切换。
     configured = [bool(value) for value in remote_config()]
     if any(configured):
         if not all(configured):
             raise FlowError("远程青龙配置不完整：elm_ql_url、elm_ql_client_id、elm_ql_client_secret 必须同时填写；未写入任何目标")
         return QingLong(), "远程青龙"
+    if (os.getenv("DAIDAI_API_BASE") or "").strip() and (os.getenv("DAIDAI_TOKEN") or "").strip():
+        return DaidaiPanel(), "呆呆面板"
     return LocalQingLong(), "本地青龙"
 
 

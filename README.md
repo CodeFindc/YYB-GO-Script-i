@@ -71,11 +71,11 @@ ql repo "https://github.com/lcmovie/YYB-GO-Script-i.git" "^(wx-script|idp-script
 | 移动云盘（code版） | [`ydyp_code.py`](wx-script/ydyp_code.py) |
 | 顺丰速运自动任务 | [`sfsy.py`](wx-script/sfsy.py) |
 | 影视飓风 | [`YSJF.js`](wx-script/YSJF.js) |
-| 铛铛一下 | [`DDYX.py`](wx-script/DDYX.py) |
 | 海信爱家 | [`hxaj.js`](wx-script/hxaj.js) |
 | 囤囤熊 | [`ttx.py`](wx-script/ttx.py) |
 | 交个朋友签到 | [`jgpy.js`](wx-script/jgpy.js) |
 | 绿蜜蜂签到 | [`lmf.py`](wx-script/lmf.py) |
+| 乐学先锋领鸡蛋 | [`lxxf.py`](wx-script/lxxf.py) |
 
 ## 独立脚本
 
